@@ -66,7 +66,7 @@
 
 **Tools:** Antigravity, Codex, and ChatGPT  
 **AI use:** Organized the report, log, source code, results, figures, and reproduction materials into final archives.  
-**My decision/judgement:** I will make the final submission decision and add the GitHub URL after publishing the repository.
+**My decision/judgement:** I made the final submission decision and published the source repository at https://github.com/0hickenduck/visual-media-clip-adapter.
 
 ## Summary of responsibility
 
