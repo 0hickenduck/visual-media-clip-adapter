@@ -1,0 +1,238 @@
+\documentclass[a4paper,10pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{geometry}
+\geometry{a4paper, margin=0.72in}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{microtype}
+\setlist{nosep,leftmargin=*}
+\hypersetup{colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+
+\title{\textbf{Failure Analysis and Few-Shot Adaptation of Frozen CLIP on CIFAR-100}}
+\author{
+Student ID: 37266595 \\
+Name: Bowen Li \\
+Department/Major: Electrical Engineering and Information Systems (EEIS) \\
+Laboratory: Minematsu--Saito Laboratory \\
+Research Topic: Representation Learning for Speech Models\\
+\small (The specific research direction is still being refined.)
+}
+\date{July 2026}
+
+\begin{document}
+\maketitle
+
+\section{Summary of the Target Paper}
+
+The target paper is \textit{Learning Transferable Visual Models from Natural Language Supervision} by Radford et al., presented at ICML 2021~\cite{radford2021clip}. Conventional image classifiers normally use a fixed classification head whose output positions correspond to a predetermined label set. CLIP instead pre-trains an image encoder and a text encoder on 400 million image--text pairs. Matching image and text representations are encouraged to have high similarity, while non-matching pairs are pushed apart.
+
+At inference time, a downstream class name can be inserted into a natural-language template such as ``a photo of a dog.'' The resulting text representation acts as a class vector. An image is assigned to the text prompt with the highest similarity. This allows zero-shot transfer to a new label set without fitting a task-specific classifier on labelled examples from that dataset.
+
+\section{Understanding of the Method}
+
+The most useful way for me to understand CLIP is to compare it with a conventional linear classifier. Both can ultimately classify an image by taking dot products between an image feature and one vector per class. The important difference is \emph{where the class vectors come from}.
+
+For a conventional linear classifier, the frozen image representation $f\in\mathbb{R}^{512}$ is passed to a learned layer:
+\begin{equation}
+    z_c = w_c^{\top}f+b_c,
+\end{equation}
+where each class vector $w_c$ is learned from labelled target-dataset images. In contrast, CLIP creates the class vector from language:
+\begin{equation}
+    t_c=\operatorname{TextEncoder}(\text{``a photo of a }c\text{''}),\qquad
+    z_c=s\,f^{\top}t_c,
+\end{equation}
+where $s$ is CLIP's learned logit scale. Therefore, CLIP is not restricted to a fixed target-dataset classification head. Changing the prompt changes the class vector and can change the prediction.
+
+The word \emph{zero-shot} does not mean that the model receives no information about CIFAR-100. It means that no labelled CIFAR-100 training image is used to fit new parameters. The 100 class names are still provided as prompts, while the ground-truth test labels are used only afterward to calculate accuracy.
+
+This project compares three ways to use the same frozen CLIP image representation:
+\begin{enumerate}
+    \item \textbf{Zero-shot CLIP:} no target-dataset parameters are trained. The original image feature is compared directly with the 100 prompt-derived text features.
+    \item \textbf{Linear probe:} a new $512\rightarrow100$ linear classifier is trained from labelled CIFAR-100 examples. The prompt-derived classifier is no longer used for the final decision.
+    \item \textbf{Residual adapter:} a small network learns to modify the image feature, but the modified feature is still classified using the original prompt-derived text features.
+\end{enumerate}
+
+The model is \texttt{openai/clip-vit-base-patch32}, which produces 512-dimensional normalized image and text embeddings. The CLIP image and text encoders remain frozen throughout the experiments.
+
+\section{Execution Environment and Experimental Design}
+
+Experiments were run on a university laboratory server (\texttt{valkyrie03}) with an NVIDIA RTX A6000 GPU (48 GB VRAM). The project uses Python 3.11, PyTorch 2.7.1, Torchvision 0.22.1, Hugging Face \texttt{transformers}, and \texttt{uv}. CIFAR-100 contains 50,000 training and 10,000 test images, with 100 classes and a source resolution of $32\times32$ pixels~\cite{krizhevsky2009cifar}.
+
+Image and text features are extracted once and cached. The recorded test-set feature-extraction time was approximately 10.94 seconds. Subsequent training operates only on cached 512-dimensional features; every recorded linear-probe or adapter run completed in less than 0.6 seconds on this server.
+
+For each few-shot setting, the training split contains 1, 4, or 16 labelled images per class, corresponding to 100, 400, or 1,600 training examples. Four additional images per class form a validation set. Training uses three random seeds. Table~\ref{tab:matrix} summarizes all 19 experiment runs.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Method} & \textbf{Shots/class} & \textbf{Seeds} & \textbf{Runs} & \textbf{Trainable parameters} \\
+\midrule
+Zero-shot CLIP & 0 & -- & 1 & 0 \\
+Linear probe & 1, 4, 16 & 0, 1, 2 & 9 & 51,300 \\
+Residual adapter & 1, 4, 16 & 0, 1, 2 & 9 & 66,112 \\
+\midrule
+\textbf{Total} & -- & -- & \textbf{19} & -- \\
+\bottomrule
+\end{tabular}
+\caption{Experimental matrix. All methods use the same frozen CLIP feature cache and official CIFAR-100 test split.}
+\label{tab:matrix}
+\end{table}
+
+\section{Failure Case Analysis}
+
+Zero-shot CLIP reaches 64.17\% top-1 accuracy. This is a useful baseline, but the saved predictions reveal conditions in which it fails. The analysis below separates observed evidence from causal interpretation.
+
+\subsection{Failure Condition 1: No Dataset-Specific Correction in Zero-Shot Inference}
+
+Under the single prompt template ``a photo of a \{class\},'' zero-shot CLIP must use its original image--text geometry without seeing any labelled CIFAR-100 examples. If a test image lies closer to the wrong prompt vector, there is no target-dataset training signal to correct it.
+
+The prediction gallery in Figure~\ref{fig:pred_changes} provides concrete examples. A \emph{sea} image is predicted as \emph{pine tree} with confidence 0.24; a \emph{shark} image is predicted as \emph{dolphin} with confidence 0.47; and a \emph{porcupine} image is predicted as \emph{raccoon} with confidence 0.31. After 16-shot adapter training, these examples become \emph{sea} (0.45), \emph{shark} (0.59), and \emph{porcupine} (0.48), respectively.
+
+These transitions experimentally show that the frozen zero-shot representation is not optimally aligned with the appearance of every CIFAR-100 class. A plausible explanation is a combination of prompt--dataset mismatch and weak visual evidence in $32\times32$ images. However, the current experiment does not isolate language ambiguity from resolution or other data-distribution effects, so it would be too strong to attribute every error to one cause.
+
+\subsection{Failure Condition 2: Adaptation Improves the Average but Regresses Some Samples and Classes}
+
+The adapter improves aggregate accuracy, but its learned transformation is applied to every image. It cannot know in advance which zero-shot predictions should remain unchanged. Figure~\ref{fig:pred_changes} shows several regressions: \emph{mountain}$\rightarrow$\emph{road}, \emph{skunk}$\rightarrow$\emph{bear}, \emph{cockroach}$\rightarrow$\emph{ray}, \emph{lawn mower}$\rightarrow$\emph{tractor}, \emph{girl}$\rightarrow$\emph{woman}, and \emph{sunflower}$\rightarrow$\emph{poppy}. In the lawn-mower example, zero-shot assigns 0.72 confidence to the correct class, but the adapted model selects \emph{tractor} with 0.62.
+
+The class-level comparison in Figure~\ref{fig:class_changes} confirms that this is not limited to isolated images. Although \emph{ray}, \emph{caterpillar}, and \emph{lobster} gain roughly 35--40 percentage points, \emph{kangaroo}, \emph{crab}, and \emph{shrew} show the largest declines. Thus, ``overall accuracy improved'' does not mean that every class or example improved.
+
+A likely mechanism is that the global adapter learns shifts that are useful for the majority of its training examples but harmful near some existing decision boundaries. Semantically or visually related labels, such as \emph{girl}/\emph{woman} and \emph{lawn mower}/\emph{tractor}, make such boundary crossings easier. This remains an interpretation rather than a controlled proof of the exact cause.
+
+\section{Improvement Made}
+
+With AI-assisted development, this project implements a lightweight residual feature adapter, following the general feature-adaptation idea of CLIP-Adapter~\cite{gao2021clipadapter}. For an original normalized image feature $f$, the adapter computes
+\begin{align}
+    A(f) &= W_2\bigl(\operatorname{ReLU}(W_1 f)\bigr),\\
+    f' &= \operatorname{normalize}\bigl((1-\alpha)f+\alpha A(f)\bigr),\qquad \alpha=0.2,\\
+    \text{logits} &= s f'T^{\top},
+\end{align}
+where $W_1$ maps 512 dimensions to a 64-dimensional bottleneck, $W_2$ maps back to 512 dimensions, and $T$ contains the 100 frozen text features. Only the 66,112 adapter parameters are trained.
+
+The residual mixture keeps 80\% of the original feature in the explicit weighted sum and adds a 20\% learned component. This constrains the adapted representation to remain influenced by the original CLIP feature, but it does \emph{not} guarantee exact zero-shot behavior or prevent every regression. The adapter MLP is randomly initialized, and its correction affects all samples.
+
+Training uses AdamW, learning rate $10^{-3}$, weight decay $10^{-4}$, cross-entropy loss, a maximum of 100 epochs, and early stopping with patience 10 based on validation accuracy.
+
+\section{Comparison Before and After Improvement}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{l r r@{\,$\pm$\,}l r@{\,$\pm$\,}l r}
+\toprule
+\textbf{Method} & \textbf{Shots} & \multicolumn{2}{c}{\textbf{Top-1 (\%)}} & \multicolumn{2}{c}{\textbf{Top-5 (\%)}} & \textbf{Params} \\
+\midrule
+Zero-shot CLIP & 0 & 64.17 & 0.00 & 88.12 & 0.00 & 0 \\
+\midrule
+Linear probe & 1 & 30.54 & 1.97 & 57.65 & 1.23 & 51,300 \\
+Linear probe & 4 & 49.74 & 0.40 & 79.26 & 0.30 & 51,300 \\
+Linear probe & 16 & 60.42 & 0.37 & 87.48 & 0.41 & 51,300 \\
+\midrule
+Residual adapter & 1 & 64.50 & 0.21 & 88.71 & 0.18 & 66,112 \\
+Residual adapter & 4 & 66.66 & 0.90 & 90.33 & 0.35 & 66,112 \\
+Residual adapter & 16 & \textbf{69.85} & \textbf{0.49} & \textbf{92.17} & \textbf{0.07} & 66,112 \\
+\bottomrule
+\end{tabular}
+\caption{Test accuracy, reported as mean $\pm$ standard deviation across three seeds for trained methods.}
+\label{tab:results}
+\end{table}
+
+At 16 shots per class, the adapter improves top-1 accuracy by 5.68 percentage points over zero-shot CLIP. The linear probe improves as more labelled examples are added, but remains below zero-shot even at 16 shots. In this experiment, the result suggests that preserving the prompt-derived text classifier and adjusting the image representation is more data-efficient than replacing that classifier with a new linear head.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{accuracy_vs_shots.png}
+        \caption{Top-1 accuracy versus labelled examples per class.}
+        \label{fig:acc_vs_shots}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{accuracy_vs_parameters.png}
+        \caption{Accuracy versus trainable parameter count.}
+        \label{fig:acc_vs_params}
+    \end{subfigure}
+    \caption{Aggregate comparisons across methods and labelled-data budgets.}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{class_level_changes_16shot.png}
+        \caption{Largest per-class changes for the 16-shot adapter, averaged across seeds.}
+        \label{fig:class_changes}
+    \end{subfigure}\hfill
+    \begin{subfigure}[t]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{prediction_changes_16shot_seed0.png}
+        \caption{Examples corrected and regressed by the 16-shot adapter (seed 0).}
+        \label{fig:pred_changes}
+    \end{subfigure}
+    \caption{Class-level and sample-level effects of the residual adapter.}
+\end{figure}
+
+\section{Limitations}
+
+\begin{enumerate}
+    \item \textbf{Resolution was not isolated experimentally.} CIFAR-100 images are upsampled from $32\times32$ to CLIP's input size, but the current results do not prove that resolution is the cause of particular errors. A controlled follow-up should downsample the same higher-resolution images to several resolutions, re-upsample them identically, and measure accuracy, confidence, and embedding drift.
+    \item \textbf{Single prompt template.} Only ``a photo of a \{class\}'' was evaluated. Prompt ensembling or more descriptive class prompts might change both the zero-shot baseline and the measured adapter gain.
+    \item \textbf{Single backbone and dataset.} Only ViT-B/32 and CIFAR-100 were tested. The conclusion may not transfer to larger CLIP models, higher-resolution datasets, or tasks other than image classification.
+    \item \textbf{Fixed hyperparameters.} The bottleneck size, residual weight, learning rate, and early-stopping rule were not systematically searched. A different configuration could change the ranking or the class-level regressions.
+    \item \textbf{Limited implementation audit.} The project was developed extensively with generative AI assistance. I did not independently inspect every line of code, so the submitted source should be read as an AI-assisted experimental implementation rather than a fully independent reimplementation.
+\end{enumerate}
+
+\section{Use of Generative AI}
+
+Generative AI was used extensively rather than only for grammar correction.
+
+\begin{itemize}
+    \item \textbf{Tools:} Antigravity, OpenAI Codex, and ChatGPT.
+    \item \textbf{Implementation and execution:} Antigravity and Codex were used together to create and modify the project structure, feature extraction, zero-shot evaluation, linear-probe training, residual-adapter training, result aggregation, plotting, server commands, debugging, material generation, package checking, and final file organization.
+    \item \textbf{Conceptual review and report revision:} ChatGPT was used to explain CLIP, zero-shot prompts, linear probes, and adapters through comparisons; to identify unsupported causal claims; and to revise the report and AI usage log.
+    \item \textbf{My own decisions and judgement:} I selected CLIP and CIFAR-100, checked that the final outputs and figures were not obviously abnormal, decided which materials to submit, and reviewed the central conceptual distinction between prompt-derived class vectors, a learned linear classifier, and a feature adapter. I also accepted the revised failure-analysis structure and the removal or weakening of claims that were not directly supported by the experiment.
+\end{itemize}
+
+I did not independently write, run, or inspect every line of the implementation, and I did not initially read every paragraph of the AI-generated report draft. Therefore, this report does not claim fully independent code authorship or complete manual verification. A separate generative-AI usage log is included with the submission.
+
+\section{Discussion}
+
+The main conceptual result for me is that CLIP zero-shot classification and a conventional linear classifier are closer mathematically than they first appear. Both compare an image feature with one vector per class. The distinction is that a linear probe learns those class vectors from labelled target images, whereas CLIP generates them from text prompts. This explains both CLIP's flexibility and its sensitivity to prompt wording.
+
+The adapter occupies a middle position. It keeps the prompt-derived class vectors but learns a small target-specific transformation of the image feature. In this experiment, that strategy performs better than a linear probe with a similar number of trainable parameters. The evidence does not prove that adapters are universally superior; it shows that, under very small labelled budgets and a frozen CLIP backbone, retaining the pre-trained image--text decision structure is useful.
+
+The failure analysis also prevents an overly simple conclusion. The adapter's mean accuracy improves, yet some confident zero-shot predictions are destroyed and several classes regress. A better future method might apply adaptation only when a learned detector predicts that zero-shot is unreliable, or use a confidence-gated residual weight rather than a single global $\alpha$.
+
+This project is also related to my developing research interest in representation learning for speech models. The shared question is how to reuse a broad pre-trained representation for a narrower downstream task without erasing useful structure already present in the representation.
+
+\section{Source Code Availability}
+
+The complete source code, configuration, result CSV files, figures, and reproduction scripts are included in the submitted project archive. The main reproduction command is:
+\begin{center}
+\texttt{bash scripts/run\_all.sh}
+\end{center}
+At the time this report was finalized, the source code was included directly in the submission archive. A GitHub mirror is available at: \url{https://github.com/0hickenduck/visual-media-clip-adapter}.
+\begin{thebibliography}{9}
+\bibitem{radford2021clip}
+A. Radford et al., ``Learning Transferable Visual Models from Natural Language Supervision,'' \textit{Proceedings of the 38th International Conference on Machine Learning}, 2021.
+
+\bibitem{gao2021clipadapter}
+P. Gao et al., ``CLIP-Adapter: Better Vision-Language Models with Feature Adapters,'' arXiv:2110.04544, 2021.
+
+\bibitem{krizhevsky2009cifar}
+A. Krizhevsky, ``Learning Multiple Layers of Features from Tiny Images,'' University of Toronto Technical Report, 2009.
+\end{thebibliography}
+
+\end{document}
